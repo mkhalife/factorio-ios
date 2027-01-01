@@ -1,0 +1,31 @@
+name: FactorioIOS
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "26.0"
+targets:
+  FactorioIOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: runtime/PlaceholderMain.m
+    postBuildScripts:
+      - name: Assemble FactorioIOS
+        script: /bin/bash "${SRCROOT}/tools/xcode_build.sh"
+        basedOnDependencyAnalysis: false
+    settings:
+      base:
+        PRODUCT_NAME: FactorioIOS
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.factorio
+        DEVELOPMENT_TEAM: ""
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_ENTITLEMENTS: FactorioIOS.entitlements
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: NO
+        MARKETING_VERSION: "2.1.28"
+        CURRENT_PROJECT_VERSION: "88205"
+        ARCHS: arm64
+        ONLY_ACTIVE_ARCH: YES
+        ENABLE_USER_SCRIPT_SANDBOXING: NO

@@ -1,0 +1,6 @@
+{
+  "device_udid": "YOUR_DEVICE_UDID",
+  "team_id": "YOUR_APPLE_TEAM_ID",
+  "bundle_id": "com.example.factorio",
+  "ota_base_url": "https://your-host.ts.net/factorio"
+}
