@@ -101,7 +101,21 @@ SDL_DECLSPEC Sint32 SDLCALL SDL_DYNAPI_entry(Uint32 apiver, void *table, Uint32 
 
 
 def patch_sdl3_uikit(source: Path) -> None:
-    """Apply clean Duo scene, orientation, inset, reserve, and live render scale hooks."""
+    """Apply clean Duo/iPad scene, orientation, input, inset, reserve, and live render scale hooks."""
+
+    # Restore upstream UIKit/dynapi files from the verified tarball so patching is always idempotent.
+    with tarfile.open(SDL_ARCHIVE) as tar:
+        for rel in (
+            "src/video/uikit/SDL_uikitwindow.m",
+            "src/video/uikit/SDL_uikitvideo.m",
+            "src/video/uikit/SDL_uikitviewcontroller.m",
+            "src/video/uikit/SDL_uikitmetalview.m",
+            "src/video/uikit/SDL_uikitevents.m",
+            "src/dynapi/SDL_dynapi.c",
+        ):
+            member = tar.extractfile(f"{SDL_STEM}/{rel}")
+            if member is not None:
+                (source / rel).write_bytes(member.read())
 
     # 1. SDL_uikitwindow.m: active UIWindowScene + initial frame ordering + pixel scale
     win_m = source / "src/video/uikit/SDL_uikitwindow.m"
@@ -278,11 +292,11 @@ void FIOSUIKitRequestLayoutUpdate(void)
 #endif
 
 #ifdef SDL_PLATFORM_IOS
-    if (data != nil && data.uiwindow != nil &&
-        data.uiwindow.traitCollection.userInterfaceIdiom == UIUserInterfaceIdiomPhone) {
+    if (data != nil && data.uiwindow != nil) {
         extern float FIOSGetReservedBottom(void);
         extern float FIOSGetCornerMargin(void);
-        CGFloat corner = (CGFloat)FIOSGetCornerMargin();
+        BOOL isPhone = (data.uiwindow.traitCollection.userInterfaceIdiom == UIUserInterfaceIdiomPhone);
+        CGFloat corner = isPhone ? (CGFloat)FIOSGetCornerMargin() : 0.0;
         CGFloat reserve = (CGFloat)FIOSGetReservedBottom();
         UIEdgeInsets safe = data.uiwindow.safeAreaInsets;
         UIEdgeInsets inset = UIEdgeInsetsZero;
@@ -294,7 +308,8 @@ void FIOSUIKitRequestLayoutUpdate(void)
         } else {
             inset.bottom = reserve;
         }
-        if (inset.top + inset.bottom < frame.size.height - 64.0 &&
+        if ((corner > 0.0 || reserve > 0.0) &&
+            inset.top + inset.bottom < frame.size.height - 64.0 &&
             inset.left + inset.right < frame.size.width - 64.0) {
             frame = UIEdgeInsetsInsetRect(frame, inset);
         }
@@ -322,8 +337,7 @@ void FIOSUIKitRequestLayoutUpdate(void)
 #ifdef SDL_PLATFORM_IOS
     if (window && window->internal) {
         SDL_UIKitWindowData *data = (__bridge SDL_UIKitWindowData *)window->internal;
-        if (data != nil && data.uiwindow != nil &&
-            data.uiwindow.traitCollection.userInterfaceIdiom == UIUserInterfaceIdiomPhone) {
+        if (data != nil && data.uiwindow != nil) {
             CGRect frame = UIKit_ComputeViewFrame(window, data.uiwindow.screen);
             if (!CGRectEqualToRect(self.view.frame, frame)) {
                 self.view.autoresizingMask = UIViewAutoresizingNone;
@@ -504,7 +518,105 @@ void FIOSUIKitGetMetalDrawableSize(int *pixW, int *pixH)
         metal_m.write_text(metal_m.read_text() + "\n" + metal_hooks)
 
 
-    # 5. src/dynapi/SDL_dynapi.c: mark iOS dummy SDL_DYNAPI_entry weak so our real
+    # 5. SDL_uikitevents.m: Magic Keyboard / GCMouse auto-hide notification, mouse focus fallback,
+    #    and Cmd + . -> Escape mapping.
+    events_m = source / "src/video/uikit/SDL_uikitevents.m"
+    replace_once(
+        events_m,
+        "static id keyboard_connect_observer = nil;",
+        """#include <stdatomic.h>
+
+static _Atomic(uint64_t) g_fios_last_hw_notify_ns = 0;
+
+static void FIOSNotifyHardwareInputUsed(void)
+{
+    uint64_t now = SDL_GetTicksNS();
+    uint64_t prev = atomic_load_explicit(&g_fios_last_hw_notify_ns, memory_order_relaxed);
+    if (prev != 0 && (now - prev) < 500000000ULL) {
+        return;
+    }
+    atomic_store_explicit(&g_fios_last_hw_notify_ns, now, memory_order_relaxed);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSNotificationCenter.defaultCenter postNotificationName:@"FIOSHardwareInputDetected" object:nil];
+    });
+}
+
+static SDL_Window *FIOSFallbackMouseWindow(void)
+{
+    SDL_Window *window = SDL_GetMouseFocus();
+    if (!window) {
+        window = SDL_GetKeyboardFocus();
+    }
+    if (!window) {
+        int count = 0;
+        SDL_Window **wins = SDL_GetWindows(&count);
+        if (wins && count > 0) {
+            window = wins[0];
+        }
+        SDL_free(wins);
+    }
+    return window;
+}
+
+static id keyboard_connect_observer = nil;""",
+        "uikitevents fios helpers",
+    )
+    replace_once(
+        events_m,
+        """    keyboard.keyboardInput.keyChangedHandler = ^(GCKeyboardInput *kbrd, GCControllerButtonInput *key, GCKeyCode keyCode, BOOL pressed) {
+        Uint64 timestamp = SDL_GetTicksNS();
+        SDL_SendKeyboardKey(timestamp, keyboardID, 0, (SDL_Scancode)keyCode, pressed);
+    };""",
+        """    keyboard.keyboardInput.keyChangedHandler = ^(GCKeyboardInput *kbrd, GCControllerButtonInput *key, GCKeyCode keyCode, BOOL pressed) {
+        (void)key;
+        Uint64 timestamp = SDL_GetTicksNS();
+        if (pressed) {
+            FIOSNotifyHardwareInputUsed();
+        }
+        static bool g_fios_cmd_period_esc = false;
+        if (keyCode == GCKeyCodePeriod) {
+            BOOL cmdHeld = ([kbrd buttonForKeyCode:GCKeyCodeLeftGUI].isPressed ||
+                            [kbrd buttonForKeyCode:GCKeyCodeRightGUI].isPressed);
+            if (pressed && cmdHeld) {
+                g_fios_cmd_period_esc = true;
+                SDL_SendKeyboardKey(timestamp, keyboardID, 0, SDL_SCANCODE_ESCAPE, true);
+                return;
+            }
+            if (!pressed && g_fios_cmd_period_esc) {
+                g_fios_cmd_period_esc = false;
+                SDL_SendKeyboardKey(timestamp, keyboardID, 0, SDL_SCANCODE_ESCAPE, false);
+                return;
+            }
+        }
+        SDL_SendKeyboardKey(timestamp, keyboardID, 0, (SDL_Scancode)keyCode, pressed);
+    };""",
+        "uikitevents cmd period esc",
+    )
+    replace_once(
+        events_m,
+        """static void OnGCMouseButtonChanged(SDL_MouseID mouseID, Uint8 button, BOOL pressed)
+{
+    Uint64 timestamp = SDL_GetTicksNS();
+    SDL_SendMouseButton(timestamp, SDL_GetMouseFocus(), mouseID, button, pressed);
+}""",
+        """static void OnGCMouseButtonChanged(SDL_MouseID mouseID, Uint8 button, BOOL pressed)
+{
+    Uint64 timestamp = SDL_GetTicksNS();
+    if (pressed) {
+        FIOSNotifyHardwareInputUsed();
+    }
+    SDL_SendMouseButton(timestamp, FIOSFallbackMouseWindow(), mouseID, button, pressed);
+}""",
+        "uikitevents mouse button fallback",
+    )
+    replace_once(
+        events_m,
+        "SDL_SendMouseWheel(timestamp, SDL_GetMouseFocus(), mouseID, horizontal, vertical, mouse_scroll_direction);",
+        "SDL_SendMouseWheel(timestamp, FIOSFallbackMouseWindow(), mouseID, horizontal, vertical, mouse_scroll_direction);",
+        "uikitevents mouse wheel fallback",
+    )
+
+    # 7. src/dynapi/SDL_dynapi.c: mark iOS dummy SDL_DYNAPI_entry weak so our real
     #    SDL_dynapi_export.c implementation overrides it cleanly.
     dynapi_src = source / "src/dynapi/SDL_dynapi.c"
     replace_once(

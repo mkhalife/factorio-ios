@@ -35,6 +35,7 @@
 @property(nonatomic, strong) UIButton *schemePillBtn;
 @property(nonatomic, strong) UIButton *kbPillBtn;
 @property(nonatomic, strong) UIButton *perfPillBtn;
+@property(nonatomic, strong) UIButton *escPillBtn;
 @property(nonatomic, strong) UIButton *eyePillBtn;
 @property(nonatomic, strong) UILabel *toastLabel;
 
@@ -224,8 +225,9 @@ static NSString *FIOSSchemeTitle(FIOSControlScheme s) {
         _schemePillBtn = [self pillButtonWithSymbol:nil title:FIOSSchemeTitle(_scheme) action:@selector(cycleScheme)];
         _kbPillBtn     = [self pillButtonWithSymbol:@"keyboard" title:nil action:@selector(toggleKB)];
         _perfPillBtn   = [self pillButtonWithSymbol:@"gauge.with.dots.needle.67percent" title:@"60" action:@selector(toggleSettings)];
+        _escPillBtn    = [self pillButtonWithSymbol:nil title:@"Esc" action:@selector(tapPillEsc)];
         _eyePillBtn    = [self pillButtonWithSymbol:@"eye" title:nil action:@selector(toggleHidden)];
-        for (UIView *v in @[_schemePillBtn, _kbPillBtn, _perfPillBtn, _eyePillBtn]) {
+        for (UIView *v in @[_schemePillBtn, _kbPillBtn, _perfPillBtn, _escPillBtn, _eyePillBtn]) {
             [_topPill addSubview:v];
         }
 
@@ -256,7 +258,14 @@ static NSString *FIOSSchemeTitle(FIOSControlScheme s) {
                                  GCControllerDidConnectNotification, GCControllerDidDisconnectNotification]) {
             [nc addObserver:self selector:@selector(hardwareChanged:) name:name object:nil];
         }
+        [nc addObserver:self selector:@selector(hardwareInputActivity:) name:@"FIOSHardwareInputDetected" object:nil];
         [nc addObserver:self selector:@selector(appBackgrounded) name:UIApplicationWillResignActiveNotification object:nil];
+
+        if (@available(iOS 13.4, *)) {
+            UIHoverGestureRecognizer *hover = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(indirectPointerHoverDetected:)];
+            hover.allowedTouchTypes = @[@(UITouchTypeIndirectPointer)];
+            [_canvas addGestureRecognizer:hover];
+        }
 
 #if FIOS_HAS_HINGE_API
         if (@available(iOS 27.1, *)) {
@@ -284,8 +293,13 @@ static NSString *FIOSSchemeTitle(FIOSControlScheme s) {
             }
         }];
 
-        /* Show touch controls by default on launch; only auto-hide when an
-         * explicit external hardware DidConnect notification fires. */
+        /* Auto-hide touch controls at launch if a real external mouse/trackpad
+         * or extended controller is already attached (e.g. iPad Magic Keyboard).
+         * Otherwise show touch controls and auto-hide on first hardware event. */
+        if (FIOSHasConnectedHardware()) {
+            self.hardwareSuppressed = YES;
+            fprintf(stderr, "FIOS: external hardware already connected at launch — hiding touch overlay\n");
+        }
         [self wakeControls];
     }
     return self;
@@ -319,6 +333,33 @@ static NSString *FIOSSchemeTitle(FIOSControlScheme s) {
         [self showToast:@"Touch controls restored"];
     }
     [self setNeedsLayout];
+}
+
+- (void)hardwareInputActivity:(NSNotification *)note {
+    (void)note;
+    if (!self.hardwareSuppressed) {
+        self.hardwareSuppressed = YES;
+        fprintf(stderr, "FIOS: hardware input activity detected — hiding touch overlay\n");
+        if (!self.userOverrodeHardware) {
+            [self releaseAllInputs];
+            [self showToast:@"Hardware input connected — touch hidden"];
+        }
+        [self setNeedsLayout];
+    }
+}
+
+- (void)indirectPointerHoverDetected:(UIHoverGestureRecognizer *)recognizer API_AVAILABLE(ios(13.4)) {
+    if (recognizer.state == UIGestureRecognizerStateBegan || recognizer.state == UIGestureRecognizerStateChanged) {
+        [self hardwareInputActivity:nil];
+    }
+}
+
+- (void)tapPillEsc {
+    FIOSHapticLight();
+    FIOSKeyboard(FIOS_SC_ESCAPE, 1);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.035 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        FIOSKeyboard(FIOS_SC_ESCAPE, 0);
+    });
 }
 
 - (void)appBackgrounded {
@@ -484,6 +525,10 @@ static NSString *FIOSSchemeTitle(FIOSControlScheme s) {
     BOOL isPortrait = b.size.height > b.size.width;
     UIEdgeInsets safe = self.safeAreaInsets;
 
+    // Pass 100% of trackpad/mouse/pencil/direct touches straight to SDL3 when overlay is hidden.
+    self.canvas.hidden = hidden;
+    self.canvas.userInteractionEnabled = !hidden;
+
     // Reserve lower portion for GamepadDeck in portrait mode (0 in landscape or hidden).
     CGFloat reserve = [self detectPortraitReserveForBounds:b];
     if (fabs(reserve - self.lastReserve) > 0.5) {
@@ -511,16 +556,21 @@ static NSString *FIOSSchemeTitle(FIOSControlScheme s) {
     if (!self.topPill.hidden) {
         CGFloat pillH = 34.0;
         if (hidden) {
-            CGFloat pillW = 44.0;
+            CGFloat pillW = 86.0;
+            self.topPill.alpha = 0.58;
             self.topPill.frame = CGRectMake((b.size.width - pillW) * 0.5, MAX(safe.top, 8.0), pillW, pillH);
             self.schemePillBtn.hidden = YES;
             self.kbPillBtn.hidden = YES;
             self.perfPillBtn.hidden = YES;
-            self.eyePillBtn.frame = CGRectMake(4, 2, 36, 30);
+            self.escPillBtn.hidden = NO;
+            self.escPillBtn.frame = CGRectMake(6, 2, 38, 30);
+            self.eyePillBtn.frame = CGRectMake(46, 2, 36, 30);
         } else {
+            self.topPill.alpha = 1.0;
             self.schemePillBtn.hidden = NO;
             self.kbPillBtn.hidden = NO;
             self.perfPillBtn.hidden = NO;
+            self.escPillBtn.hidden = YES;
             CGFloat pillW = 204.0;
             self.topPill.frame = CGRectMake((b.size.width - pillW) * 0.5, MAX(safe.top, 8.0), pillW, pillH);
             self.schemePillBtn.frame = CGRectMake(6, 2, 64, 30);

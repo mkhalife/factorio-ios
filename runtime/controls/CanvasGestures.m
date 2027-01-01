@@ -87,10 +87,19 @@
     self.longPressTimer = nil;
 }
 
+- (UITouch *)firstDirectTouchFromSet:(NSSet<UITouch *> *)touches {
+    for (UITouch *t in touches) {
+        if (t.type == UITouchTypeIndirectPointer) continue;
+        return t;
+    }
+    return nil;
+}
+
 - (NSArray<UITouch *> *)liveTouchesFromEvent:(UIEvent *)event excluding:(NSSet<UITouch *> *)excluded {
     NSMutableArray<UITouch *> *live = [NSMutableArray array];
     for (UITouch *t in event.allTouches) {
         if (t.view != self) continue;
+        if (t.type == UITouchTypeIndirectPointer) continue;
         if (excluded && [excluded containsObject:t]) continue;
         if (t.phase == UITouchPhaseBegan || t.phase == UITouchPhaseMoved || t.phase == UITouchPhaseStationary) {
             [live addObject:t];
@@ -163,8 +172,9 @@
     }
 
     // Single live touch — always clear any stale pinch flag first.
+    UITouch *t = [self firstDirectTouchFromSet:touches];
+    if (!t) return;
     self.pinchActive = NO;
-    UITouch *t = touches.anyObject;
     CGPoint p = [t locationInView:self];
     self.touchStartPos = p;
     self.lastPanPos = p;
@@ -225,7 +235,8 @@
     }
 
     if (!self.trackingSingle) return;
-    UITouch *t = touches.anyObject;
+    UITouch *t = [self firstDirectTouchFromSet:touches];
+    if (!t) return;
     CGPoint p = [t locationInView:self];
     CGFloat moveFromStart = hypot(p.x - self.touchStartPos.x, p.y - self.touchStartPos.y);
 
@@ -309,7 +320,8 @@
         return;
     }
 
-    UITouch *t = touches.anyObject;
+    UITouch *t = [self firstDirectTouchFromSet:touches];
+    if (!t) return;
     CGPoint p = [t locationInView:self];
     CGFloat dist = hypot(p.x - self.touchStartPos.x, p.y - self.touchStartPos.y);
     CFTimeInterval dur = t.timestamp - self.touchStartTime;
